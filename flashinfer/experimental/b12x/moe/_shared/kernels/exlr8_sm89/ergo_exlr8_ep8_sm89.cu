@@ -795,6 +795,8 @@ DEFINE_RG_ELASTIC(exlr8_route_group_elastic_bm320, 320u)
 //     - Improvement 3.4: optional zero-overhead per-layer route_log_counts accumulator.
 // ============================================================================
 static constexpr uint32_t kCpuMoeMagic             = 0x45435055u;
+static constexpr uint32_t kCpuMoeVersion           = 3u;
+static constexpr uint32_t kCpuMoeOffAbandonedSeq   = 48u;
 static constexpr uint32_t kCpuMoeRuntimeCfgMagic   = 0x4F564631u; // "OVF1"
 static constexpr uint32_t kCpuMoeOffCtrl           = 0u;
 static constexpr uint32_t kCpuMoeOffReq            = 64u;
@@ -851,6 +853,8 @@ __device__ __forceinline__ bool cpu_moe_is_enabled(const uint8_t* cpu_mailbox) {
     if (cpu_mailbox == nullptr) return false;
     const uint32_t magic = *reinterpret_cast<const uint32_t*>(cpu_mailbox + kCpuMoeOffCtrl + 0u);
     if (magic != kCpuMoeMagic) return false;
+    const uint32_t ver = *reinterpret_cast<const uint32_t*>(cpu_mailbox + kCpuMoeOffCtrl + 4u);
+    if (ver != kCpuMoeVersion) return false;
     return cpu_moe_ld_acq_sys_u32(cpu_mailbox + kCpuMoeOffCtrl + 8u) != 0u;
 }
 
@@ -1337,6 +1341,9 @@ extern "C" __global__ __launch_bounds__(32, 1) void exlr8_cpu_moe_wait(
         if (cpu_moe_globaltimer_ns() - t0 >= timeout_ns) {
             *reinterpret_cast<uint32_t*>(cpu_mailbox + kCpuMoeOffReady + 8u) = kCpuMoeStatusGpuTimeout;
             cpu_moe_inc_sys_u32(cpu_mailbox + kCpuMoeOffStats + 24u); // gpu_timeout_count
+            // R2-P1-2: Release-store explicit abandoned_seq BEFORE clearing enabled=0 so daemon
+            // only ever syncs ready_seq up to an explicitly abandoned sequence number.
+            cpu_moe_st_rel_sys_u64(cpu_mailbox + kCpuMoeOffCtrl + kCpuMoeOffAbandonedSeq, want);
             __threadfence_system();
             cpu_moe_st_rel_sys_u32(cpu_mailbox + kCpuMoeOffCtrl + 8u, 0u);
             cold_meta[3] = 1u;
