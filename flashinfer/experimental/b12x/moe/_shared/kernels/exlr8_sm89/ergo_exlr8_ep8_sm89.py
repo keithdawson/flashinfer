@@ -393,9 +393,14 @@ def default_prefill_r_cap(
     e_local: int = 32,
     num_global: int = 256,
 ) -> int:
-    """Tightened full-EP route capacity for prefill (3.0x mean e_local/num_global load, guarded by E-01).
+    """Tightened full-EP route capacity for prefill (guarded by E-01).
 
-    EP8 (e_local=32, num_global=256) defaults to 0.375; EP4 (e_local=64) defaults to 0.750.
+    EP8 (e_local=32, num_global=256) uses 3.0x mean load = 0.375 (matching Hugh's
+    empirical worst-layer EP8 skew 0.386). EP4 (e_local=64, lower per-GPU skew;
+    empirical worst layer across 63L x 4 domains is 0.494) uses 2.25x mean load =
+    0.5625, saving ~241 MiB/GPU on non-2MB 8K prefill scratch vs 0.75 while
+    keeping ~14% headroom above worst observed skew. Override with
+    FLARE_ERGO_EXLR8_PREFILL_RCAP_FRAC (e.g. 0.50 or 0.75).
     """
     full = max_tokens * top_k
     if max_tokens <= 128:
@@ -405,7 +410,8 @@ def default_prefill_r_cap(
         frac = float(raw)
     else:
         ratio = float(e_local) / float(max(1, num_global))
-        frac = min(1.0, 3.0 * ratio)
+        mult = 3.0 if int(e_local) <= 32 else 2.25
+        frac = min(1.0, mult * ratio)
     if frac >= 1.0:
         return full
     cap = int((full * frac) + 63) // 64 * 64
