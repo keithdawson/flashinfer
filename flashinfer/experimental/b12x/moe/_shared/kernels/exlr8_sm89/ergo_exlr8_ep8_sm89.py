@@ -200,6 +200,24 @@ def find_nvcc() -> str:
     which = shutil.which("nvcc")
     if which:
         candidates.append(Path(which))
+    # Discover pip-installed nvidia-cuda-nvcc (CUDA 13: nvidia/cu13/bin/nvcc; CUDA 12: nvidia/cuda_nvcc/bin/nvcc)
+    try:
+        import importlib.util
+        import sysconfig
+
+        search_roots: list[Path] = []
+        spec = importlib.util.find_spec("nvidia")
+        if spec is not None and spec.submodule_search_locations:
+            search_roots.extend(Path(p) for p in spec.submodule_search_locations)
+        for key in ("platlib", "purelib"):
+            p = sysconfig.get_paths().get(key)
+            if p:
+                search_roots.append(Path(p) / "nvidia")
+        for root in search_roots:
+            candidates.append(root / "cu13" / "bin" / "nvcc")
+            candidates.append(root / "cuda_nvcc" / "bin" / "nvcc")
+    except Exception:
+        pass
     candidates.append(Path("/usr/local/cuda/bin/nvcc"))
     for cand in candidates:
         if cand.is_file() and os.access(cand, os.X_OK):
@@ -217,7 +235,7 @@ def compile_exlr8_ep8_cubin(capability: tuple[int, int] = (8, 9), *, force: bool
     src_bytes = _SOURCE.read_bytes()
     nvcc = find_nvcc()
     ver = subprocess.run([nvcc, "--version"], check=True, capture_output=True, text=True).stdout
-    arch = f"sm_{capability[0]}{capability[1]}"
+    arch = f"sm_{capability[0]}{capability[1]}a" if capability >= (12, 0) else f"sm_{capability[0]}{capability[1]}"
     digest = hashlib.sha256(arch.encode() + b"\0" + ver.encode() + b"\0" + src_bytes).hexdigest()[:24]
 
     cache_root = Path(os.environ.get("B12X_SM89_CUBIN_CACHE", Path.home() / ".cache" / "b12x_sm89_cubins"))
@@ -368,12 +386,32 @@ def max_tasks_bound(max_tokens: int, top_k: int, e_local: int, bm: int, r_cap: i
     return max(1, min(r_lim, e_local + (r_lim + bm - 1) // bm))
 
 
-def default_prefill_r_cap(max_tokens: int, top_k: int) -> int:
-    """Tightened EP8 route capacity for prefill (3.0x mean 1/8 load = 0.375, guarded by E-01)."""
+def default_prefill_r_cap(
+    max_tokens: int,
+    top_k: int,
+    *,
+    e_local: int = 32,
+    num_global: int = 256,
+) -> int:
+    """Tightened full-EP route capacity for prefill (guarded by E-01).
+
+    EP8 (e_local=32, num_global=256) uses 3.0x mean load = 0.375 (matching Hugh's
+    empirical worst-layer EP8 skew 0.386). EP4 (e_local=64, lower per-GPU skew;
+    empirical worst layer across 63L x 4 domains is 0.494) uses 2.25x mean load =
+    0.5625, saving ~241 MiB/GPU on non-2MB 8K prefill scratch vs 0.75 while
+    keeping ~14% headroom above worst observed skew. Override with
+    FLARE_ERGO_EXLR8_PREFILL_RCAP_FRAC (e.g. 0.50 or 0.75).
+    """
     full = max_tokens * top_k
     if max_tokens <= 128:
         return full
-    frac = float(os.environ.get("FLARE_ERGO_EXLR8_PREFILL_RCAP_FRAC", "0.375"))
+    raw = os.environ.get("FLARE_ERGO_EXLR8_PREFILL_RCAP_FRAC", "").strip()
+    if raw:
+        frac = float(raw)
+    else:
+        ratio = float(e_local) / float(max(1, num_global))
+        mult = 3.0 if int(e_local) <= 32 else 2.25
+        frac = min(1.0, mult * ratio)
     if frac >= 1.0:
         return full
     cap = int((full * frac) + 63) // 64 * 64
