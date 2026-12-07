@@ -745,6 +745,671 @@ DEFINE_RG_ELASTIC(exlr8_route_group_elastic_bm320, 320u)
 #undef DEFINE_RG_ELASTIC
 
 // ============================================================================
+// Section 0B: Pandora Hybrid CPU-Cold MXFP4 Decode Mailbox Kernels
+//   Matches cpu_moe/ergo_cpu_moe_abi.h byte-for-byte.
+//   Features:
+//     - Runtime switchable via cpu_mailbox->ctrl.enabled (0 = pure-GPU PCIe paging).
+//     - Improvement 2 (opt-in overflow_max > 0): deterministic cross-rank greedy
+//       overflow from busiest EP4 rank + optional 2.6 quantization-sensitivity tie-breaker.
+//     - Blocking Item #2: bounded %globaltimer timeout in exlr8_cpu_moe_wait with
+//       sticky ctrl->enabled=0 disable + in-flight GPU PCIe fallback replanning.
+//     - Improvement 3.4: optional zero-overhead per-layer route_log_counts accumulator.
+// ============================================================================
+static constexpr uint32_t kCpuMoeMagic             = 0x45435055u;
+static constexpr uint32_t kCpuMoeRuntimeCfgMagic   = 0x4F564631u; // "OVF1"
+static constexpr uint32_t kCpuMoeOffCtrl           = 0u;
+static constexpr uint32_t kCpuMoeOffReq            = 64u;
+static constexpr uint32_t kCpuMoeOffReady          = 128u;
+static constexpr uint32_t kCpuMoeOffStats          = 192u;
+static constexpr uint32_t kCpuMoeOffRuntimeCfg     = 256u;
+static constexpr uint32_t kCpuMoeOffRoutes         = 4096u;
+static constexpr uint32_t kCpuMoeOffInBf16         = 65536u;
+static constexpr uint32_t kCpuMoeOffOutBf16        = 2162688u;
+static constexpr uint32_t kCpuMoeMaxTokens         = 128u;
+static constexpr uint32_t kCpuMoeMaxRoutes         = 1024u;
+static constexpr uint32_t kCpuMoeRouteFlagOverflow = 0x80000000u;
+static constexpr uint32_t kCpuMoeStatusOk          = 0u;
+static constexpr uint32_t kCpuMoeStatusGpuTimeout  = 0xDEAD0001u;
+static constexpr uint64_t kCpuMoeDefaultTimeoutNs  = 250000000ull; // 250 ms (M5)
+
+__device__ __forceinline__ uint32_t cpu_moe_ld_acq_sys_u32(const void* ptr) {
+    uint32_t v;
+    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
+    return v;
+}
+
+__device__ __forceinline__ uint64_t cpu_moe_ld_acq_sys_u64(const void* ptr) {
+    uint64_t v;
+    asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(v) : "l"(ptr) : "memory");
+    return v;
+}
+
+__device__ __forceinline__ uint2 cpu_moe_ld_sys_u2(const void* ptr) {
+    uint32_t x, y;
+    asm volatile("ld.relaxed.sys.global.v2.u32 {%0, %1}, [%2];" : "=r"(x), "=r"(y) : "l"(ptr) : "memory");
+    return make_uint2(x, y);
+}
+
+__device__ __forceinline__ void cpu_moe_st_rel_sys_u32(void* ptr, uint32_t v) {
+    asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(ptr), "r"(v) : "memory");
+}
+
+__device__ __forceinline__ void cpu_moe_st_rel_sys_u64(void* ptr, uint64_t v) {
+    asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(ptr), "l"(v) : "memory");
+}
+
+__device__ __forceinline__ void cpu_moe_inc_sys_u32(void* ptr) {
+    asm volatile("red.relaxed.sys.global.add.u32 [%0], 1;" :: "l"(ptr) : "memory");
+}
+
+__device__ __forceinline__ uint64_t cpu_moe_globaltimer_ns() {
+    uint64_t t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    return t;
+}
+
+__device__ __forceinline__ bool cpu_moe_is_enabled(const uint8_t* cpu_mailbox) {
+    if (cpu_mailbox == nullptr) return false;
+    const uint32_t magic = *reinterpret_cast<const uint32_t*>(cpu_mailbox + kCpuMoeOffCtrl + 0u);
+    if (magic != kCpuMoeMagic) return false;
+    return cpu_moe_ld_acq_sys_u32(cpu_mailbox + kCpuMoeOffCtrl + 8u) != 0u;
+}
+
+// cold_meta layout (8 uint32s):
+//   [0] = num_cold_routes (mandatory cold + overflow)
+//   [1] = num_cold_tokens
+//   [2] = num_tokens_total (n_tok)
+//   [3] = fallback_needed flag (0 = OK, 1 = GPU timeout or daemon error status -> trigger PCIe replan)
+//   [4] = num_overflow_routes (telemetry)
+//   [5] = num_hot_routes (roff, used by timeout/error fallback replanner to append safely)
+//   [6] = dispatched_to_cpu (1 iff enabled==1 AND num_cold_routes > 0; latched per-layer for B1/M2!)
+extern "C" __global__ __launch_bounds__(256, 4) void exlr8_route_group_cpu_hybrid_bm16(
+    const int32_t* __restrict__ topk_ids,
+    const int32_t* __restrict__ global_to_local,
+    const int32_t* __restrict__ valid_tokens_ptr,
+    const int32_t* __restrict__ expert_to_slot,
+    const int32_t* __restrict__ active_slots_ptr,
+    uint32_t* __restrict__ d_counts,
+    int32_t* __restrict__ sorted_ridx,
+    int32_t* __restrict__ route_to_pos,
+    Exlr8TaskDesc* __restrict__ tasks,
+    uint32_t* __restrict__ num_tasks,
+    uint32_t* __restrict__ num_local_routes,
+    uint8_t* cpu_mailbox,
+    uint32_t* __restrict__ cold_meta,
+    uint32_t* __restrict__ cold_tok_ids,
+    uint32_t* __restrict__ route_log_counts,
+    const float* __restrict__ sensitivity_row,
+    uint64_t* hot_masks_table,
+    uint32_t layer_idx,
+    uint32_t ep_rank,
+    uint32_t overflow_max,
+    float a_gpu,
+    float b_gpu,
+    float a_cpu,
+    float b_cpu,
+    float sync_us,
+    uint32_t max_tokens,
+    uint32_t top_k,
+    uint32_t E_local,
+    uint32_t max_slots,
+    uint32_t r_cap,
+    uint32_t max_tasks,
+    uint32_t* __restrict__ overflow_cnt
+) {
+    const uint32_t tid = threadIdx.x;
+    uint32_t n_tok = max_tokens;
+    if (valid_tokens_ptr != nullptr) {
+        int32_t vt = valid_tokens_ptr[0];
+        if (vt < 0) vt = 0;
+        if (static_cast<uint32_t>(vt) < n_tok) n_tok = static_cast<uint32_t>(vt);
+    }
+
+    // Optional runtime config override at cpu_mailbox + 256 (written by Flare at startup so
+    // overflow/sensitivity/route_log can be toggled on Pandora without re-exporting CUDA graphs).
+    uint32_t eff_overflow_max = overflow_max;
+    float eff_a_gpu = a_gpu;
+    float eff_b_gpu = b_gpu;
+    float eff_a_cpu = a_cpu;
+    float eff_b_cpu = b_cpu;
+    float eff_sync_us = sync_us;
+    const float* eff_sensitivity_row = sensitivity_row;
+    bool do_route_log = (route_log_counts != nullptr);
+    if (cpu_mailbox != nullptr) {
+        const uint32_t cfg_magic = *reinterpret_cast<const uint32_t*>(cpu_mailbox + kCpuMoeOffRuntimeCfg + 0u);
+        if (cfg_magic == kCpuMoeRuntimeCfgMagic) {
+            eff_overflow_max = *reinterpret_cast<const uint32_t*>(cpu_mailbox + kCpuMoeOffRuntimeCfg + 4u);
+            eff_a_gpu        = *reinterpret_cast<const float*>(cpu_mailbox + kCpuMoeOffRuntimeCfg + 8u);
+            eff_b_gpu        = *reinterpret_cast<const float*>(cpu_mailbox + kCpuMoeOffRuntimeCfg + 12u);
+            eff_a_cpu        = *reinterpret_cast<const float*>(cpu_mailbox + kCpuMoeOffRuntimeCfg + 16u);
+            eff_b_cpu        = *reinterpret_cast<const float*>(cpu_mailbox + kCpuMoeOffRuntimeCfg + 20u);
+            eff_sync_us      = *reinterpret_cast<const float*>(cpu_mailbox + kCpuMoeOffRuntimeCfg + 24u);
+            const uint32_t use_sens = *reinterpret_cast<const uint32_t*>(cpu_mailbox + kCpuMoeOffRuntimeCfg + 28u);
+            const uint32_t rl_en    = *reinterpret_cast<const uint32_t*>(cpu_mailbox + kCpuMoeOffRuntimeCfg + 32u);
+            if (use_sens == 0u) eff_sensitivity_row = nullptr;
+            do_route_log = (route_log_counts != nullptr) && (rl_en != 0u);
+        }
+    }
+
+    // Optional Improvement 3.4 route-count logging (batched in SMEM -> <=64 L2 atomics/layer;
+    // works identically in both CPU-offload and pure-GPU PCIe fallback modes).
+    __shared__ uint32_t s_log_cnt[256];
+    if (do_route_log) {
+        s_log_cnt[tid] = 0u;
+        __syncthreads();
+        const uint32_t R_val = n_tok * top_k;
+        for (uint32_t r = tid; r < R_val; r += 256u) {
+            int32_t ge = topk_ids[r];
+            if (ge >= 0 && ge < 256) {
+                int32_t le = (global_to_local != nullptr) ? global_to_local[ge] : ge;
+                if (le >= 0 && static_cast<uint32_t>(le) < E_local) {
+                    atomicAdd(&s_log_cnt[ge], 1u);
+                }
+            }
+        }
+        __syncthreads();
+        uint32_t c_log = s_log_cnt[tid];
+        if (c_log > 0u) {
+            atomicAdd(&route_log_counts[tid], c_log);
+        }
+    }
+
+    uint32_t eff_slots = max_slots;
+    if (active_slots_ptr != nullptr) {
+        int32_t as = active_slots_ptr[0];
+        if (as < 0) as = 0;
+        if (static_cast<uint32_t>(as) < eff_slots) eff_slots = static_cast<uint32_t>(as);
+    }
+
+    // H6: Always publish this rank's exact 64-bit hot residency bitmask into the shared
+    // 4 KiB MappedHost table (even while disabled, so re-arm starts with fresh residency).
+    __shared__ int32_t s_slot[64];
+    if (tid < 64u) {
+        int32_t sl = (tid < E_local)
+            ? ((expert_to_slot != nullptr) ? expert_to_slot[tid] : static_cast<int32_t>(tid))
+            : -1;
+        if (sl >= static_cast<int32_t>(eff_slots)) sl = -1;
+        s_slot[tid] = sl;
+    }
+    __syncthreads();
+    if (tid == 0u && hot_masks_table != nullptr && layer_idx < 63u && ep_rank < 4u && E_local == 64u) {
+        uint64_t my_mask = 0ull;
+        for (uint32_t le = 0u; le < 64u; ++le) {
+            if (s_slot[le] >= 0) my_mask |= (1ull << le);
+        }
+        cpu_moe_st_rel_sys_u64(&hot_masks_table[layer_idx * 4u + ep_rank], my_mask);
+    }
+
+    if (!cpu_moe_is_enabled(cpu_mailbox) || max_tokens > kCpuMoeMaxTokens) {
+        if (tid == 0u && cold_meta != nullptr) {
+            cold_meta[0] = 0u;
+            cold_meta[1] = 0u;
+            cold_meta[2] = n_tok;
+            cold_meta[3] = 0u;
+            cold_meta[4] = 0u;
+            cold_meta[5] = 0u;
+            cold_meta[6] = 0u;
+        }
+        exlr8_route_group_impl<16u>(
+            topk_ids, global_to_local, valid_tokens_ptr, expert_to_slot, active_slots_ptr,
+            d_counts, sorted_ridx, route_to_pos, tasks, num_tasks, num_local_routes,
+            max_tokens, top_k, E_local, max_slots, r_cap, max_tasks, overflow_cnt
+        );
+        return;
+    }
+
+    const uint32_t R_max = max_tokens * top_k;
+    const uint32_t R_valid = n_tok * top_k;
+
+    __shared__ uint32_t s_global_cnt[256];
+    __shared__ uint8_t  s_ovf_flag[256];
+    __shared__ uint32_t s_hot_cnt[64];
+    __shared__ uint32_t s_hot_off[64];
+    __shared__ uint32_t s_hot_cur[64];
+    __shared__ uint32_t s_hot_toff[64];
+    __shared__ uint32_t s_cold_cnt[64];
+    __shared__ uint32_t s_cold_off[64];
+    __shared__ uint32_t s_cold_cur[64];
+    __shared__ uint8_t  s_local_ovf[64];
+    __shared__ uint32_t s_tok_used[kCpuMoeMaxTokens];
+    __shared__ uint32_t s_tok_map[kCpuMoeMaxTokens];
+
+    s_global_cnt[tid] = 0u;
+    s_ovf_flag[tid] = 0u;
+    if (tid < 64u) {
+        s_hot_cnt[tid]   = 0u;
+        s_hot_off[tid]   = 0u;
+        s_hot_cur[tid]   = 0u;
+        s_hot_toff[tid]  = 0u;
+        s_cold_cnt[tid]  = 0u;
+        s_cold_off[tid]  = 0u;
+        s_cold_cur[tid]  = 0u;
+        s_local_ovf[tid] = 0u;
+    }
+    if (tid < kCpuMoeMaxTokens) {
+        s_tok_used[tid] = 0u;
+        s_tok_map[tid]  = 0u;
+    }
+    __syncthreads();
+
+    // Pass 1: count all 256 global experts (identical across all 4 EP4 ranks!)
+    for (uint32_t r = tid; r < R_valid; r += 256u) {
+        int32_t ge = topk_ids[r];
+        if (ge >= 0 && ge < 256) {
+            atomicAdd(&s_global_cnt[ge], 1u);
+        }
+    }
+    __syncthreads();
+
+    // H6 Option (a) + Improvement 2.1-2.6: Exact cross-rank residency greedy overflow.
+    // Reads published per-rank 64-bit hot masks (at most 1-step stale on peer ranks, exact on self):
+    //   - Counts ONLY hot experts toward gpu_cost[rk].
+    //   - Counts ALL cold experts across all 4 ranks toward exact mandatory cpu_cost.
+    //   - Selects ONLY hot experts as overflow candidates (never wastes steps on already-cold experts).
+    if (tid == 0u && eff_overflow_max > 0u && E_local == 64u) {
+        uint64_t rmask[4] = {~0ull, ~0ull, ~0ull, ~0ull};
+        uint64_t my_mask = 0ull;
+        for (uint32_t le = 0u; le < 64u; ++le) {
+            if (s_slot[le] >= 0) my_mask |= (1ull << le);
+        }
+        if (hot_masks_table != nullptr && layer_idx < 63u) {
+            for (uint32_t rk = 0u; rk < 4u; ++rk) {
+                rmask[rk] = (rk == ep_rank) ? my_mask : cpu_moe_ld_acq_sys_u64(&hot_masks_table[layer_idx * 4u + rk]);
+            }
+        } else if (ep_rank < 4u) {
+            rmask[ep_rank] = my_mask;
+        }
+
+        float gpu_cost[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        uint32_t cold_exps = 0u;
+        uint32_t cold_routes = 0u;
+        for (uint32_t ge = 0u; ge < 256u; ++ge) {
+            const uint32_t m = s_global_cnt[ge];
+            if (m == 0u) continue;
+            const uint32_t rk = ge >> 6;
+            const uint32_t le = ge & 63u;
+            if (((rmask[rk] >> le) & 1ull) != 0ull) {
+                gpu_cost[rk] += eff_a_gpu + eff_b_gpu * static_cast<float>(m);
+            } else {
+                ++cold_exps;
+                cold_routes += m;
+            }
+        }
+        float cpu_cost = (cold_exps > 0u)
+            ? (eff_sync_us + static_cast<float>(cold_exps) * eff_a_cpu + static_cast<float>(cold_routes) * eff_b_cpu)
+            : 0.0f;
+
+        for (uint32_t step = 0u; step < eff_overflow_max; ++step) {
+            uint32_t r_star = 0u;
+            for (uint32_t rk = 1u; rk < 4u; ++rk) {
+                if (gpu_cost[rk] > gpu_cost[r_star]) r_star = rk;
+            }
+            int32_t best_ge = -1;
+            uint32_t best_m = 0xFFFFFFFFu;
+            float best_sens = -1.0e30f;
+            const uint32_t base_ge = r_star << 6;
+            const uint64_t star_mask = rmask[r_star];
+            for (uint32_t le = 0u; le < 64u; ++le) {
+                if (((star_mask >> le) & 1ull) == 0ull) continue; // H6: skip cold experts!
+                const uint32_t ge = base_ge + le;
+                const uint32_t m = s_global_cnt[ge];
+                if (m == 0u || s_ovf_flag[ge] != 0u) continue;
+                const float sens = (eff_sensitivity_row != nullptr) ? eff_sensitivity_row[ge] : 0.0f;
+                bool better = false;
+                if (m < best_m) {
+                    better = true;
+                } else if (m == best_m && eff_sensitivity_row != nullptr && sens > best_sens) {
+                    better = true;
+                }
+                if (better) {
+                    best_ge = static_cast<int32_t>(ge);
+                    best_m = m;
+                    best_sens = sens;
+                }
+            }
+            if (best_ge < 0) break;
+            const float ec_gpu = eff_a_gpu + eff_b_gpu * static_cast<float>(best_m);
+            const float ec_cpu = eff_a_cpu + eff_b_cpu * static_cast<float>(best_m) + ((cpu_cost == 0.0f) ? eff_sync_us : 0.0f);
+            const float old_max_gpu = fmaxf(fmaxf(gpu_cost[0], gpu_cost[1]), fmaxf(gpu_cost[2], gpu_cost[3]));
+            const float old_wall = fmaxf(old_max_gpu, cpu_cost);
+            float ng0 = gpu_cost[0], ng1 = gpu_cost[1], ng2 = gpu_cost[2], ng3 = gpu_cost[3];
+            if (r_star == 0u) ng0 -= ec_gpu;
+            else if (r_star == 1u) ng1 -= ec_gpu;
+            else if (r_star == 2u) ng2 -= ec_gpu;
+            else ng3 -= ec_gpu;
+            const float new_max_gpu = fmaxf(fmaxf(ng0, ng1), fmaxf(ng2, ng3));
+            const float new_cpu = cpu_cost + ec_cpu;
+            const float new_wall = fmaxf(new_max_gpu, new_cpu);
+            if (new_wall >= old_wall) break;
+            s_ovf_flag[best_ge] = 1u;
+            gpu_cost[r_star] -= ec_gpu;
+            cpu_cost = new_cpu;
+        }
+    }
+    __syncthreads();
+
+    // Pass 2: partition local routes into GPU-hot vs CPU-(cold|overflow)
+    for (uint32_t r = tid; r < R_max; r += 256u) {
+        if (r < R_valid) {
+            int32_t ge = topk_ids[r];
+            int32_t le = (ge >= 0) ? ((global_to_local != nullptr) ? global_to_local[ge] : ge) : -1;
+            if (le >= 0 && static_cast<uint32_t>(le) < E_local) {
+                const bool is_ovf = (ge >= 0 && ge < 256) && (s_ovf_flag[ge] != 0u) && (s_slot[le] >= 0);
+                if (is_ovf) s_local_ovf[le] = 1u;
+                if (s_slot[le] >= 0 && !is_ovf) {
+                    atomicAdd(&s_hot_cnt[le], 1u);
+                } else {
+                    atomicAdd(&s_cold_cnt[le], 1u);
+                    s_tok_used[r / top_k] = 1u;
+                }
+            } else {
+                route_to_pos[r] = -1;
+            }
+        } else {
+            route_to_pos[r] = -1;
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        if (overflow_cnt != nullptr) overflow_cnt[0] = 0u;
+        uint32_t roff = 0u;
+        uint32_t toff = 0u;
+        uint32_t coff = 0u;
+        uint32_t ovf_routes = 0u;
+        for (uint32_t e = 0u; e < E_local; ++e) {
+            const uint32_t avail_r = (roff < r_cap) ? (r_cap - roff) : 0u;
+            uint32_t ch = (s_hot_cnt[e] < avail_r) ? s_hot_cnt[e] : avail_r;
+            const uint32_t avail_t = (toff < max_tasks) ? (max_tasks - toff) : 0u;
+            const uint32_t max_c_by_t = avail_t * 16u;
+            if (ch > max_c_by_t) ch = max_c_by_t;
+            s_hot_cnt[e]  = ch;
+            s_hot_off[e]  = roff;
+            s_hot_cur[e]  = roff;
+            s_hot_toff[e] = toff;
+            roff += ch;
+            if (ch > 0u) toff += (ch + 15u) >> 4;
+
+            const uint32_t avail_c = (coff < kCpuMoeMaxRoutes) ? (kCpuMoeMaxRoutes - coff) : 0u;
+            uint32_t cc = (s_cold_cnt[e] < avail_c) ? s_cold_cnt[e] : avail_c;
+            s_cold_cnt[e] = cc;
+            s_cold_off[e] = coff;
+            s_cold_cur[e] = coff;
+            coff += cc;
+            if (s_local_ovf[e] != 0u) ovf_routes += cc;
+        }
+        num_tasks[0] = toff;
+        if (num_local_routes != nullptr) num_local_routes[0] = roff;
+
+        uint32_t n_cold_tok = 0u;
+        for (uint32_t t = 0u; t < n_tok; ++t) {
+            if (s_tok_used[t] != 0u) {
+                s_tok_map[t] = n_cold_tok;
+                cold_tok_ids[n_cold_tok] = t;
+                ++n_cold_tok;
+            }
+        }
+        cold_meta[0] = coff;
+        cold_meta[1] = n_cold_tok;
+        cold_meta[2] = n_tok;
+        cold_meta[3] = 0u;
+        cold_meta[4] = ovf_routes;
+        cold_meta[5] = roff;
+        // B1 + M2: Latch per-layer dispatch flag; skip doorbell/wait entirely when coff == 0!
+        cold_meta[6] = (coff > 0u) ? 1u : 0u;
+    }
+    __syncthreads();
+
+    uint32_t* routes_u32 = reinterpret_cast<uint32_t*>(cpu_mailbox + kCpuMoeOffRoutes);
+    for (uint32_t r = tid; r < R_valid; r += 256u) {
+        int32_t ge = topk_ids[r];
+        int32_t le = (ge >= 0) ? ((global_to_local != nullptr) ? global_to_local[ge] : ge) : -1;
+        if (le >= 0 && static_cast<uint32_t>(le) < E_local) {
+            const bool is_ovf = (s_local_ovf[le] != 0u);
+            if (s_slot[le] >= 0 && !is_ovf) {
+                uint32_t pos = atomicAdd(&s_hot_cur[le], 1u);
+                const uint32_t end_e = s_hot_off[le] + s_hot_cnt[le];
+                if (pos < end_e && pos < r_cap) {
+                    sorted_ridx[pos] = static_cast<int32_t>(r);
+                    route_to_pos[r] = static_cast<int32_t>(pos);
+                } else {
+                    route_to_pos[r] = -1;
+                    if (overflow_cnt != nullptr) atomicAdd(overflow_cnt, 1u);
+                }
+            } else {
+                uint32_t cpos = atomicAdd(&s_cold_cur[le], 1u);
+                const uint32_t end_c = s_cold_off[le] + s_cold_cnt[le];
+                if (cpos < end_c && cpos < kCpuMoeMaxRoutes) {
+                    const uint32_t tok = r / top_k;
+                    route_to_pos[r] = -static_cast<int32_t>(cpos) - 2;
+                    uint4 desc;
+                    desc.x = static_cast<uint32_t>(ge);
+                    desc.y = s_tok_map[tok];
+                    desc.z = tok | (is_ovf ? kCpuMoeRouteFlagOverflow : 0u);
+                    desc.w = cpos;
+                    *reinterpret_cast<uint4*>(routes_u32 + cpos * 4u) = desc;
+                } else {
+                    route_to_pos[r] = -1;
+                    if (overflow_cnt != nullptr) atomicAdd(overflow_cnt, 1u);
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    for (uint32_t e = tid; e < E_local; e += 256u) {
+        if (d_counts != nullptr) d_counts[e] = s_hot_cnt[e] + s_cold_cnt[e];
+        const uint32_t ch = s_hot_cnt[e];
+        if (ch == 0u) continue;
+        const int32_t sl = s_slot[e];
+        const uint32_t base = s_hot_off[e];
+        const uint32_t tbase = s_hot_toff[e];
+        const uint32_t nchunks = (ch + 15u) >> 4;
+        for (uint32_t c = 0u; c < nchunks; ++c) {
+            const uint32_t off = c * 16u;
+            const uint32_t cnt = (ch - off < 16u) ? (ch - off) : 16u;
+            Exlr8TaskDesc d;
+            d.expert_id = e;
+            d.start = base + off;
+            d.count = cnt;
+            d.slot = sl;
+            tasks[tbase + c] = d;
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256, 4) void exlr8_cpu_moe_post_copy(
+    const uint16_t* __restrict__ hidden_bf16,
+    uint8_t* cpu_mailbox,
+    const uint32_t* __restrict__ cold_meta,
+    const uint32_t* __restrict__ cold_tok_ids,
+    uint32_t H
+) {
+    if (cold_meta == nullptr || cold_meta[6] == 0u) return;
+    const uint32_t b = blockIdx.x;
+    const uint32_t n_cold_tok = cold_meta[1];
+    if (b >= n_cold_tok) return;
+    const uint32_t orig_tok = cold_tok_ids[b];
+    const uint4* src = reinterpret_cast<const uint4*>(hidden_bf16 + static_cast<uint64_t>(orig_tok) * H);
+    uint4* dst = reinterpret_cast<uint4*>(cpu_mailbox + kCpuMoeOffInBf16 + static_cast<uint64_t>(b) * H * 2u);
+    const uint32_t n_u4 = (H * 2u) >> 4;
+    for (uint32_t i = threadIdx.x; i < n_u4; i += blockDim.x) {
+        dst[i] = src[i];
+    }
+}
+
+extern "C" __global__ __launch_bounds__(32, 1) void exlr8_cpu_moe_ring_doorbell(
+    uint8_t* cpu_mailbox,
+    uint64_t* __restrict__ cpu_seq_dev,
+    const uint32_t* __restrict__ cold_meta,
+    uint32_t layer_idx
+) {
+    // B1 + M2: Only ring when route_group latched cold_meta[6] == 1 (0 cold routes -> zero round trip!)
+    if (threadIdx.x != 0u || cold_meta == nullptr || cold_meta[6] == 0u) return;
+    const uint64_t seq = cpu_seq_dev[0] + 1ull;
+    cpu_seq_dev[0] = seq;
+    uint32_t* req_u32 = reinterpret_cast<uint32_t*>(cpu_mailbox + kCpuMoeOffReq);
+    req_u32[2] = layer_idx;
+    req_u32[3] = cold_meta[0]; // num_cold_routes
+    req_u32[4] = cold_meta[1]; // num_cold_tokens
+    req_u32[5] = cold_meta[2]; // num_tokens_total
+    req_u32[6] = cold_meta[4]; // num_overflow_routes
+    __threadfence_system();
+    cpu_moe_st_rel_sys_u64(cpu_mailbox + kCpuMoeOffReq, seq);
+}
+
+// B1 + B2 + M2: Bounded %globaltimer spin; distinguishes daemon error status (per-layer fallback,
+// keeps enabled=1) from timeout (disables until Helios watchdog re-arms, increments gpu_timeout_count).
+extern "C" __global__ __launch_bounds__(32, 1) void exlr8_cpu_moe_wait(
+    uint8_t* cpu_mailbox,
+    const uint64_t* __restrict__ cpu_seq_dev,
+    uint32_t* __restrict__ cold_meta
+) {
+    if (threadIdx.x != 0u) return;
+    if (cold_meta == nullptr || cold_meta[6] == 0u) {
+        if (cold_meta != nullptr) cold_meta[3] = 0u;
+        return;
+    }
+    const uint64_t want = cpu_seq_dev[0];
+    const void* ready_ptr = cpu_mailbox + kCpuMoeOffReady;
+    uint64_t timeout_ns = *reinterpret_cast<const uint64_t*>(cpu_mailbox + kCpuMoeOffCtrl + 40u);
+    if (timeout_ns == 0ull) timeout_ns = kCpuMoeDefaultTimeoutNs;
+    const uint64_t t0 = cpu_moe_globaltimer_ns();
+    while (cpu_moe_ld_acq_sys_u64(ready_ptr) < want) {
+        if (cpu_moe_globaltimer_ns() - t0 >= timeout_ns) {
+            *reinterpret_cast<uint32_t*>(cpu_mailbox + kCpuMoeOffReady + 8u) = kCpuMoeStatusGpuTimeout;
+            cpu_moe_inc_sys_u32(cpu_mailbox + kCpuMoeOffStats + 24u); // gpu_timeout_count
+            __threadfence_system();
+            cpu_moe_st_rel_sys_u32(cpu_mailbox + kCpuMoeOffCtrl + 8u, 0u);
+            cold_meta[3] = 1u;
+            return;
+        }
+#if __CUDA_ARCH__ >= 700
+        __nanosleep(64u);
+#endif
+    }
+    // B2: Check daemon status AFTER acquire succeeds! Non-OK triggers per-layer GPU fallback without disabling.
+    const uint32_t st = cpu_moe_ld_acq_sys_u32(cpu_mailbox + kCpuMoeOffReady + 8u);
+    cold_meta[3] = (st != kCpuMoeStatusOk) ? 1u : 0u;
+}
+
+// In-flight GPU PCIe fallback replanner: runs ONLY when exlr8_cpu_moe_wait set cold_meta[3] == 1.
+extern "C" __global__ __launch_bounds__(256, 4) void exlr8_cpu_moe_timeout_replan_bm16(
+    const int32_t* __restrict__ topk_ids,
+    const int32_t* __restrict__ global_to_local,
+    const int32_t* __restrict__ expert_to_slot,
+    const int32_t* __restrict__ active_slots_ptr,
+    const uint32_t* __restrict__ cold_meta,
+    int32_t* __restrict__ sorted_ridx,
+    int32_t* __restrict__ route_to_pos,
+    Exlr8TaskDesc* __restrict__ tasks,
+    uint32_t* __restrict__ num_tasks,
+    uint32_t top_k,
+    uint32_t E_local,
+    uint32_t max_slots,
+    uint32_t r_cap,
+    uint32_t max_tasks,
+    uint32_t* __restrict__ overflow_cnt
+) {
+    const uint32_t tid = threadIdx.x;
+    if (cold_meta == nullptr || cold_meta[3] == 0u || cold_meta[0] == 0u) {
+        if (tid == 0u) num_tasks[0] = 0u;
+        return;
+    }
+
+    const uint32_t n_tok = cold_meta[2];
+    const uint32_t base_roff = cold_meta[5];
+    const uint32_t R_valid = n_tok * top_k;
+    uint32_t eff_slots = max_slots;
+    if (active_slots_ptr != nullptr) {
+        int32_t as = active_slots_ptr[0];
+        if (as < 0) as = 0;
+        if (static_cast<uint32_t>(as) < eff_slots) eff_slots = static_cast<uint32_t>(as);
+    }
+
+    __shared__ uint32_t s_cnt[64];
+    __shared__ uint32_t s_off[64];
+    __shared__ uint32_t s_cur[64];
+    __shared__ uint32_t s_toff[64];
+    if (tid < 64u) {
+        s_cnt[tid] = 0u; s_off[tid] = 0u; s_cur[tid] = 0u; s_toff[tid] = 0u;
+    }
+    __syncthreads();
+
+    for (uint32_t r = tid; r < R_valid; r += 256u) {
+        if (route_to_pos[r] <= -2) {
+            int32_t ge = topk_ids[r];
+            int32_t le = (ge >= 0) ? ((global_to_local != nullptr) ? global_to_local[ge] : ge) : -1;
+            if (le >= 0 && static_cast<uint32_t>(le) < E_local) {
+                atomicAdd(&s_cnt[le], 1u);
+            }
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        uint32_t roff = base_roff;
+        uint32_t toff = 0u;
+        for (uint32_t e = 0u; e < E_local; ++e) {
+            const uint32_t avail_r = (roff < r_cap) ? (r_cap - roff) : 0u;
+            uint32_t c = (s_cnt[e] < avail_r) ? s_cnt[e] : avail_r;
+            const uint32_t avail_t = (toff < max_tasks) ? (max_tasks - toff) : 0u;
+            const uint32_t max_c_by_t = avail_t * 16u;
+            if (c > max_c_by_t) c = max_c_by_t;
+            s_cnt[e]  = c;
+            s_off[e]  = roff;
+            s_cur[e]  = roff;
+            s_toff[e] = toff;
+            roff += c;
+            if (c > 0u) toff += (c + 15u) >> 4;
+        }
+        num_tasks[0] = toff;
+    }
+    __syncthreads();
+
+    for (uint32_t r = tid; r < R_valid; r += 256u) {
+        if (route_to_pos[r] <= -2) {
+            int32_t ge = topk_ids[r];
+            int32_t le = (ge >= 0) ? ((global_to_local != nullptr) ? global_to_local[ge] : ge) : -1;
+            if (le >= 0 && static_cast<uint32_t>(le) < E_local) {
+                uint32_t pos = atomicAdd(&s_cur[le], 1u);
+                const uint32_t end_e = s_off[le] + s_cnt[le];
+                if (pos < end_e && pos < r_cap) {
+                    sorted_ridx[pos] = static_cast<int32_t>(r);
+                    route_to_pos[r] = static_cast<int32_t>(pos);
+                } else {
+                    route_to_pos[r] = -1;
+                    // M3: signal dropped route so finalize renormalizes remaining weights
+                    if (overflow_cnt != nullptr) atomicAdd(overflow_cnt, 1u);
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    for (uint32_t e = tid; e < E_local; e += 256u) {
+        const uint32_t c = s_cnt[e];
+        if (c == 0u) continue;
+        int32_t sl = (expert_to_slot != nullptr) ? expert_to_slot[e] : static_cast<int32_t>(e);
+        // L2: clamp stage slots (<= -2) and >= eff_slots to -1 (direct W_host PCIe fallback)
+        if (sl < 0 || sl >= static_cast<int32_t>(eff_slots)) sl = -1;
+        const uint32_t base = s_off[e];
+        const uint32_t tbase = s_toff[e];
+        const uint32_t nchunks = (c + 15u) >> 4;
+        for (uint32_t ch = 0u; ch < nchunks; ++ch) {
+            const uint32_t off = ch * 16u;
+            const uint32_t cnt = (c - off < 16u) ? (c - off) : 16u;
+            Exlr8TaskDesc d;
+            d.expert_id = e;
+            d.start = base + off;
+            d.count = cnt;
+            d.slot = sl;
+            tasks[tbase + ch] = d;
+        }
+    }
+}
+
+// ============================================================================
 // Section 1: Shared-Sign Per-Token Input Prep
 //   - exlr8_up_prep_fp16: natural order, cap=256.0f (guarantees zero hfma2 overflow!)
 //   - exlr8_up_prep_fp8 : P16 order, cap=quant_cap (64.0f for f16acc safety)
@@ -1882,6 +2547,153 @@ extern "C" __global__ __launch_bounds__(256, 2) void exlr8_ep8_local_finalize_bf
                 if (bi < n_bi) {
                     const uint32_t col = (bi * 256u + tid) * 4u;
                     uint2 xu2 = *reinterpret_cast<const uint2*>(src_row + col);
+                    float4 x = make_float4(
+                        bf16_lo_to_f32(xu2.x), bf16_hi_to_f32(xu2.x),
+                        bf16_lo_to_f32(xu2.y), bf16_hi_to_f32(xu2.y));
+                    x_reg[bi] = x;
+                    local_sq = fmaf(x.x, x.x, fmaf(x.y, x.y, fmaf(x.z, x.z, fmaf(x.w, x.w, local_sq))));
+                }
+            }
+            #pragma unroll
+            for (int d = 16; d >= 1; d >>= 1) local_sq += __shfl_xor_sync(0xFFFFFFFFu, local_sq, d);
+            if (lane == 0u) s_warp_sq[warp] = local_sq;
+            __syncthreads();
+            float total_sq = (lane < 8u) ? s_warp_sq[lane] : 0.0f;
+            #pragma unroll
+            for (int d = 4; d >= 1; d >>= 1) total_sq += __shfl_xor_sync(0xFFFFFFFFu, total_sq, d);
+            total_sq = __shfl_sync(0xFFFFFFFFu, total_sq, 0);
+            const float rstd = rsqrtf(total_sq * (1.0f / static_cast<float>(H)) + eps);
+
+            #pragma unroll
+            for (uint32_t bi = 0u; bi < 8u; ++bi) {
+                if (bi < n_bi) {
+                    const uint32_t col = (bi * 256u + tid) * 4u;
+                    float4 sc = __ldg(reinterpret_cast<const float4*>(norm_row + col));
+                    float4 x = x_reg[bi];
+                    acc[bi].x = fmaf(bf16_round_f32(x.x * rstd * sc.x), w, acc[bi].x);
+                    acc[bi].y = fmaf(bf16_round_f32(x.y * rstd * sc.y), w, acc[bi].y);
+                    acc[bi].z = fmaf(bf16_round_f32(x.z * rstd * sc.z), w, acc[bi].z);
+                    acc[bi].w = fmaf(bf16_round_f32(x.w * rstd * sc.w), w, acc[bi].w);
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    uint16_t* dst_row = out_bf16 + static_cast<uint64_t>(tok) * H;
+    if (shared_partial != nullptr && tok < n_tok) {
+        const uint16_t* sp_row = shared_partial + static_cast<uint64_t>(tok) * H;
+        #pragma unroll
+        for (uint32_t bi = 0u; bi < 8u; ++bi) {
+            if (bi < n_bi) {
+                const uint32_t col = (bi * 256u + tid) * 4u;
+                uint2 su2 = *reinterpret_cast<const uint2*>(sp_row + col);
+                acc[bi].x += bf16_lo_to_f32(su2.x);
+                acc[bi].y += bf16_hi_to_f32(su2.x);
+                acc[bi].z += bf16_lo_to_f32(su2.y);
+                acc[bi].w += bf16_hi_to_f32(su2.y);
+                *reinterpret_cast<uint2*>(dst_row + col) = f32x4_to_bf16x4(acc[bi]);
+            }
+        }
+    } else {
+        #pragma unroll
+        for (uint32_t bi = 0u; bi < 8u; ++bi) {
+            if (bi < n_bi) {
+                const uint32_t col = (bi * 256u + tid) * 4u;
+                *reinterpret_cast<uint2*>(dst_row + col) = f32x4_to_bf16x4(acc[bi]);
+            }
+        }
+    }
+}
+
+// Hybrid CPU+GPU Finalize: reads hot routes (pos >= 0) from VRAM local_down_out and
+// cold routes (pos <= -2) from pinned MappedHost cpu_mailbox out_bf16[-pos - 2] using
+// system-coherent loads (H1: ld.relaxed.sys.global.v2.u32, no __restrict__ on cpu_mailbox).
+extern "C" __global__ __launch_bounds__(256, 2) void exlr8_ep8_local_finalize_cpu_bf16(
+    const uint16_t* __restrict__ local_down_out,
+    const uint8_t* cpu_mailbox,
+    const float* __restrict__ expert_out_norm,
+    const float* __restrict__ topk_weights,
+    const int32_t* __restrict__ topk_ids,
+    const int32_t* __restrict__ global_to_local,
+    const int32_t* __restrict__ route_to_pos,
+    const int32_t* __restrict__ valid_tokens_ptr,
+    const uint16_t* __restrict__ shared_partial,
+    uint16_t* __restrict__ out_bf16,
+    uint32_t max_tokens,
+    uint32_t top_k,
+    uint32_t H,
+    float eps,
+    float extra_scale,
+    const uint32_t* __restrict__ overflow_cnt
+) {
+    const uint32_t tok = blockIdx.x;
+    if (tok >= max_tokens) return;
+    uint32_t n_tok = max_tokens;
+    if (valid_tokens_ptr != nullptr) {
+        int32_t vt = valid_tokens_ptr[0];
+        if (vt < 0) vt = 0;
+        if (static_cast<uint32_t>(vt) < n_tok) n_tok = static_cast<uint32_t>(vt);
+    }
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    __shared__ float s_warp_sq[8];
+
+    const uint16_t* cpu_out_bf16 = (cpu_mailbox != nullptr)
+        ? reinterpret_cast<const uint16_t*>(cpu_mailbox + kCpuMoeOffOutBf16)
+        : nullptr;
+
+    const uint32_t n_bi = H >> 10;
+    float4 acc[8];
+    #pragma unroll
+    for (uint32_t bi = 0u; bi < 8u; ++bi) acc[bi] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    if (tok < n_tok) {
+        float renorm = 1.0f;
+        if (overflow_cnt != nullptr && __ldg(overflow_cnt) != 0u) {
+            float w_all = 0.0f;
+            float w_kept = 0.0f;
+            for (uint32_t k = 0u; k < top_k; ++k) {
+                const uint32_t ridx = tok * top_k + k;
+                const int32_t ge = topk_ids[ridx];
+                if (ge < 0) continue;
+                const int32_t eid_s = (global_to_local != nullptr) ? global_to_local[ge] : ge;
+                if (eid_s < 0) continue;
+                const float wk = topk_weights[ridx];
+                w_all += wk;
+                if (route_to_pos[ridx] != -1) w_kept += wk;
+            }
+            if (w_kept > 1e-30f && w_kept < w_all) renorm = w_all / w_kept;
+        }
+        for (uint32_t k = 0u; k < top_k; ++k) {
+            const uint32_t ridx = tok * top_k + k;
+            const int32_t pos = route_to_pos[ridx];
+            if (pos == -1) continue;
+
+            const int32_t ge = topk_ids[ridx];
+            if (ge < 0) continue;
+            const int32_t eid_s = (global_to_local != nullptr) ? global_to_local[ge] : ge;
+            if (eid_s < 0) continue;
+            const uint32_t eid = static_cast<uint32_t>(eid_s);
+            const float w = topk_weights[ridx] * extra_scale * renorm;
+
+            const uint16_t* src_row = (pos >= 0)
+                ? (local_down_out + static_cast<uint64_t>(pos) * H)
+                : (cpu_out_bf16 + static_cast<uint64_t>(-pos - 2) * H);
+            const float* norm_row = expert_out_norm + static_cast<uint64_t>(eid) * H;
+
+            float4 x_reg[8];
+            float local_sq = 0.0f;
+            #pragma unroll
+            for (uint32_t bi = 0u; bi < 8u; ++bi) {
+                if (bi < n_bi) {
+                    const uint32_t col = (bi * 256u + tid) * 4u;
+                    // H1: system-coherent load for CPU host mailbox rows so L1/tex never serves stale layer data
+                    uint2 xu2 = (pos >= 0)
+                        ? (*reinterpret_cast<const uint2*>(src_row + col))
+                        : cpu_moe_ld_sys_u2(src_row + col);
                     float4 x = make_float4(
                         bf16_lo_to_f32(xu2.x), bf16_hi_to_f32(xu2.x),
                         bf16_lo_to_f32(xu2.y), bf16_hi_to_f32(xu2.y));

@@ -62,6 +62,12 @@ _KERNELS: tuple[str, ...] = (
     "exlr8_route_group_elastic_bm128",
     "exlr8_route_group_elastic_bm256",
     "exlr8_route_group_elastic_bm320",
+    # Pandora Hybrid CPU-Cold MXFP4 Decode Mailbox
+    "exlr8_route_group_cpu_hybrid_bm16",
+    "exlr8_cpu_moe_post_copy",
+    "exlr8_cpu_moe_ring_doorbell",
+    "exlr8_cpu_moe_wait",
+    "exlr8_cpu_moe_timeout_replan_bm16",
     # Per-token input prep (shared int8 signs & shared F16 suh)
     "exlr8_up_prep_fp16",
     "exlr8_up_prep_fp8",
@@ -125,6 +131,7 @@ _KERNELS: tuple[str, ...] = (
     "exlr8_dec_down_mcg_k3_fp8_br2",
     # EP8 Local finalize
     "exlr8_ep8_local_finalize_bf16",
+    "exlr8_ep8_local_finalize_cpu_bf16",
     # Prefill (mul1 & mcg, K=2 & K=3)
     *(
         f"exlr8_prefill_{proj}{cb}_k{k}_bm{bm}_{acc}"
@@ -613,6 +620,21 @@ def run_exlr8_ep8_moe(
     ksplit_up: int | None = None,
     ksplit_dn: int | None = None,
     quant_cap: float = 64.0,
+    cpu_mailbox: torch.Tensor | None = None,
+    cpu_seq_dev: torch.Tensor | None = None,
+    cpu_cold_meta: torch.Tensor | None = None,
+    cpu_cold_tok_ids: torch.Tensor | None = None,
+    route_log_counts: torch.Tensor | None = None,
+    sensitivity_row: torch.Tensor | None = None,
+    hot_masks_table: torch.Tensor | None = None,
+    ep_rank: int = 0,
+    overflow_max: int = 0,
+    a_gpu: float = 20.2,
+    b_gpu: float = 1.2,
+    a_cpu: float = 60.0,
+    b_cpu: float = 2.5,
+    sync_us: float = 20.0,
+    layer_idx: int = 0,
 ) -> torch.Tensor:
     """Execute one full EP8 EXLR8 (`mul1`) or ExLlamaV3 (`mcg`) MoE layer on SM89.
 
@@ -714,9 +736,86 @@ def run_exlr8_ep8_moe(
     overflow_cnt = getattr(workspace, "overflow_cnt", None)
     cb_tag = "_mcg" if codebook == "mcg" else ""
 
-    # 1. Route grouping (All-VRAM or Elastic VMM v2, E-01 bounds-guarded)
+    # 1. Route grouping (All-VRAM, Elastic VMM v2, or Pandora Hybrid CPU-Cold Mailbox)
     use_elastic_rg = (expert_to_slot is not None) or (active_slots is not None) or (d_counts is not None)
-    if use_elastic_rg:
+    use_cpu_hybrid = (
+        use_elastic_rg
+        and cpu_mailbox is not None
+        and cpu_seq_dev is not None
+        and cpu_cold_meta is not None
+        and cpu_cold_tok_ids is not None
+        and eff_mode in ("dec_fp16", "dec_fp8")
+        and eff_bm == 16
+        and max_tokens <= 128
+    )
+    if use_cpu_hybrid:
+        _launch(
+            fns["exlr8_route_group_cpu_hybrid_bm16"],
+            (1, 1, 1),
+            (256, 1, 1),
+            stream_ptr,
+            [
+                _ptr(topk_ids),
+                _ptr(global_to_local),
+                _ptr(valid_tokens),
+                _ptr(expert_to_slot),
+                _ptr(active_slots),
+                _ptr(d_counts),
+                _ptr(workspace.sorted_ridx),
+                _ptr(workspace.route_to_pos),
+                _ptr(workspace.tasks),
+                _ptr(workspace.num_tasks),
+                _ptr(workspace.num_local_routes),
+                _ptr(cpu_mailbox),
+                _ptr(cpu_cold_meta),
+                _ptr(cpu_cold_tok_ids),
+                _ptr(route_log_counts),
+                _ptr(sensitivity_row),
+                _ptr(hot_masks_table),
+                ctypes.c_uint32(int(layer_idx)),
+                ctypes.c_uint32(int(ep_rank)),
+                ctypes.c_uint32(max(0, int(overflow_max))),
+                ctypes.c_float(float(a_gpu)),
+                ctypes.c_float(float(b_gpu)),
+                ctypes.c_float(float(a_cpu)),
+                ctypes.c_float(float(b_cpu)),
+                ctypes.c_float(float(sync_us)),
+                ctypes.c_uint32(max_tokens),
+                ctypes.c_uint32(top_k),
+                ctypes.c_uint32(e_local),
+                ctypes.c_uint32(eff_max_slots),
+                ctypes.c_uint32(r_cap),
+                ctypes.c_uint32(max_tasks),
+                _ptr(overflow_cnt),
+            ],
+        )
+        # Dispatch cold activations & ring CPU doorbell BEFORE GPU hot MoE so CPU runs in parallel!
+        _launch(
+            fns["exlr8_cpu_moe_post_copy"],
+            (max_tokens, 1, 1),
+            (256, 1, 1),
+            stream_ptr,
+            [
+                _ptr(hidden),
+                _ptr(cpu_mailbox),
+                _ptr(cpu_cold_meta),
+                _ptr(cpu_cold_tok_ids),
+                ctypes.c_uint32(H),
+            ],
+        )
+        _launch(
+            fns["exlr8_cpu_moe_ring_doorbell"],
+            (1, 1, 1),
+            (32, 1, 1),
+            stream_ptr,
+            [
+                _ptr(cpu_mailbox),
+                _ptr(cpu_seq_dev),
+                _ptr(cpu_cold_meta),
+                ctypes.c_uint32(int(layer_idx)),
+            ],
+        )
+    elif use_elastic_rg:
         _launch(
             fns[f"exlr8_route_group_elastic_bm{eff_bm}"],
             (1, 1, 1),
@@ -1162,29 +1261,195 @@ def run_exlr8_ep8_moe(
         )
 
     # 4. EP8 Local Finalize (exact full-H FP32 RMSNorm + BF16 round + topk_weights)
-    _launch(
-        fns["exlr8_ep8_local_finalize_bf16"],
-        (max_tokens, 1, 1),
-        (256, 1, 1),
-        stream_ptr,
-        [
-            _ptr(workspace.down_out_bf16),
-            _ptr(out_norm),
-            _ptr(topk_weights),
-            _ptr(topk_ids),
-            _ptr(global_to_local),
-            _ptr(workspace.route_to_pos),
-            _ptr(valid_tokens),
-            _ptr(shared_partial),
-            _ptr(out_bf16),
-            ctypes.c_uint32(max_tokens),
-            ctypes.c_uint32(top_k),
-            ctypes.c_uint32(H),
-            ctypes.c_float(float(eps)),
-            ctypes.c_float(float(extra_scale)),
-            _ptr(overflow_cnt),
-        ],
-    )
+    if use_cpu_hybrid:
+        _launch(
+            fns["exlr8_cpu_moe_wait"],
+            (1, 1, 1),
+            (32, 1, 1),
+            stream_ptr,
+            [
+                _ptr(cpu_mailbox),
+                _ptr(cpu_seq_dev),
+                _ptr(cpu_cold_meta),
+            ],
+        )
+        # Blocking Item #2: safe in-flight PCIe fallback if sidecar timed out (num_tasks=0 -> no-op in normal path!)
+        _launch(
+            fns["exlr8_cpu_moe_timeout_replan_bm16"],
+            (1, 1, 1),
+            (256, 1, 1),
+            stream_ptr,
+            [
+                _ptr(topk_ids),
+                _ptr(global_to_local),
+                _ptr(expert_to_slot),
+                _ptr(active_slots),
+                _ptr(cpu_cold_meta),
+                _ptr(workspace.sorted_ridx),
+                _ptr(workspace.route_to_pos),
+                _ptr(workspace.tasks),
+                _ptr(workspace.num_tasks),
+                ctypes.c_uint32(top_k),
+                ctypes.c_uint32(e_local),
+                ctypes.c_uint32(eff_max_slots),
+                ctypes.c_uint32(r_cap),
+                ctypes.c_uint32(max_tasks),
+                _ptr(overflow_cnt),
+            ],
+        )
+        # Re-run decode up/down ONLY for timed-out fallback tasks (0 tasks -> immediate exit in ~1 us!)
+        if eff_mode == "dec_fp16":
+            up_grps = (n_br_up + eff_br - 1) // eff_br
+            dn_grps = (n_br_dn + eff_br - 1) // eff_br
+            _launch(
+                fns[f"exlr8_dec_up{cb_tag}_k{eff_bits_up}_fp16_br{eff_br}"],
+                (up_grps, max_tasks, 1),
+                (256, 1, 1),
+                stream_ptr,
+                [
+                    _ptr(w_up_buf),
+                    _ptr(eff_up_su_block),
+                    _ptr(svh_up),
+                    _ptr(suh_dn),
+                    _ptr(workspace.x_rot_buf),
+                    _ptr(workspace.x_sc),
+                    _ptr(workspace.sorted_ridx),
+                    _ptr(workspace.tasks),
+                    _ptr(workspace.num_tasks),
+                    _ptr(workspace.act_rot_buf),
+                    _ptr(workspace.act_sc),
+                    ctypes.c_uint32(I),
+                    ctypes.c_uint32(H),
+                    ctypes.c_uint32(top_k),
+                    ctypes.c_uint32(1),
+                    *up_elastic_tail,
+                ],
+            )
+            _launch(
+                fns[f"exlr8_dec_down{cb_tag}_k{eff_bits_dn}_fp16_br{eff_br}"],
+                (dn_grps, max_tasks, 1),
+                (256, 1, 1),
+                stream_ptr,
+                [
+                    _ptr(w_dn_buf),
+                    ctypes.c_uint64(0),
+                    _ptr(svh_dn),
+                    ctypes.c_uint64(0),
+                    _ptr(workspace.act_rot_buf),
+                    _ptr(workspace.act_sc),
+                    _ptr(workspace.sorted_ridx),
+                    _ptr(workspace.tasks),
+                    _ptr(workspace.num_tasks),
+                    _ptr(workspace.down_out_bf16),
+                    ctypes.c_uint64(0),
+                    ctypes.c_uint32(H),
+                    ctypes.c_uint32(I),
+                    ctypes.c_uint32(top_k),
+                    ctypes.c_uint32(1),
+                    *dn_elastic_tail,
+                ],
+            )
+        else:
+            up_grps = (n_br_up + eff_br - 1) // eff_br
+            dn_grps = (n_br_dn + eff_br - 1) // eff_br
+            _launch(
+                fns[f"exlr8_dec_up{cb_tag}_k{eff_bits_up}_fp8_br{eff_br}"],
+                (up_grps, max_tasks, 1),
+                (256, 1, 1),
+                stream_ptr,
+                [
+                    _ptr(w_up_buf),
+                    _ptr(eff_up_su_block),
+                    _ptr(svh_up),
+                    _ptr(suh_dn),
+                    _ptr(workspace.x_rot_buf),
+                    _ptr(workspace.x_sc),
+                    _ptr(workspace.sorted_ridx),
+                    _ptr(workspace.tasks),
+                    _ptr(workspace.num_tasks),
+                    _ptr(workspace.act_rot_buf),
+                    _ptr(workspace.act_sc),
+                    ctypes.c_uint32(I),
+                    ctypes.c_uint32(H),
+                    ctypes.c_uint32(top_k),
+                    ctypes.c_uint32(1),
+                    ctypes.c_float(float(quant_cap)),
+                    *up_elastic_tail,
+                ],
+            )
+            _launch(
+                fns[f"exlr8_dec_down{cb_tag}_k{eff_bits_dn}_fp8_br{eff_br}"],
+                (dn_grps, max_tasks, 1),
+                (256, 1, 1),
+                stream_ptr,
+                [
+                    _ptr(w_dn_buf),
+                    ctypes.c_uint64(0),
+                    _ptr(svh_dn),
+                    ctypes.c_uint64(0),
+                    _ptr(workspace.act_rot_buf),
+                    _ptr(workspace.act_sc),
+                    _ptr(workspace.sorted_ridx),
+                    _ptr(workspace.tasks),
+                    _ptr(workspace.num_tasks),
+                    _ptr(workspace.down_out_bf16),
+                    ctypes.c_uint64(0),
+                    ctypes.c_uint32(H),
+                    ctypes.c_uint32(I),
+                    ctypes.c_uint32(top_k),
+                    ctypes.c_uint32(1),
+                    ctypes.c_float(float(quant_cap)),
+                    *dn_elastic_tail,
+                ],
+            )
+        _launch(
+            fns["exlr8_ep8_local_finalize_cpu_bf16"],
+            (max_tokens, 1, 1),
+            (256, 1, 1),
+            stream_ptr,
+            [
+                _ptr(workspace.down_out_bf16),
+                _ptr(cpu_mailbox),
+                _ptr(out_norm),
+                _ptr(topk_weights),
+                _ptr(topk_ids),
+                _ptr(global_to_local),
+                _ptr(workspace.route_to_pos),
+                _ptr(valid_tokens),
+                _ptr(shared_partial),
+                _ptr(out_bf16),
+                ctypes.c_uint32(max_tokens),
+                ctypes.c_uint32(top_k),
+                ctypes.c_uint32(H),
+                ctypes.c_float(float(eps)),
+                ctypes.c_float(float(extra_scale)),
+                _ptr(overflow_cnt),
+            ],
+        )
+    else:
+        _launch(
+            fns["exlr8_ep8_local_finalize_bf16"],
+            (max_tokens, 1, 1),
+            (256, 1, 1),
+            stream_ptr,
+            [
+                _ptr(workspace.down_out_bf16),
+                _ptr(out_norm),
+                _ptr(topk_weights),
+                _ptr(topk_ids),
+                _ptr(global_to_local),
+                _ptr(workspace.route_to_pos),
+                _ptr(valid_tokens),
+                _ptr(shared_partial),
+                _ptr(out_bf16),
+                ctypes.c_uint32(max_tokens),
+                ctypes.c_uint32(top_k),
+                ctypes.c_uint32(H),
+                ctypes.c_float(float(eps)),
+                ctypes.c_float(float(extra_scale)),
+                _ptr(overflow_cnt),
+            ],
+        )
     return out_bf16
 
 
