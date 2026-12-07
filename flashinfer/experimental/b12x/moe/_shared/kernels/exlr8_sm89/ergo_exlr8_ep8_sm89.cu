@@ -342,7 +342,7 @@ __device__ __forceinline__ void exlr8_mcg_f16x4_core(
     uint32_t win_a, uint32_t win_b,
     uint32_t& h01, uint32_t& h23, uint32_t& h45, uint32_t& h67
 ) {
-    static_assert(K == 2 || K == 3, "EXL3 mcg supports K=2 and K=3");
+    static_assert(K == 2 || K == 3 || K == 4, "EXL3 mcg supports K=2, K=3, and K=4");
     if constexpr (K == 2) {
         asm(
             "{\n"
@@ -374,7 +374,7 @@ __device__ __forceinline__ void exlr8_mcg_f16x4_core(
             : "=r"(h01), "=r"(h23), "=r"(h45), "=r"(h67)
             : "r"(win_a), "r"(win_b)
         );
-    } else {
+    } else if constexpr (K == 3) {
         asm(
             "{\n"
             "  .reg .b32 wa, wb, t0, t1, M, mask, bias;\n"
@@ -397,6 +397,38 @@ __device__ __forceinline__ void exlr8_mcg_f16x4_core(
             "  mul.lo.u32 wb, wb, M;  lop3.b32 wb, wb, mask, bias, 0x6a;\n"
             "  prmt.b32 t0, wa, wb, 0x5410;  prmt.b32 t1, wa, wb, 0x7632;  add.rn.f16x2 %2, t0, t1;\n"
             "  shr.u32 wa, %4, 3;  and.b32 wa, wa, 0xffff;\n"
+            "  and.b32 wb, %4, 0xffff;\n"
+            "  mul.lo.u32 wa, wa, M;  lop3.b32 wa, wa, mask, bias, 0x6a;\n"
+            "  mul.lo.u32 wb, wb, M;  lop3.b32 wb, wb, mask, bias, 0x6a;\n"
+            "  prmt.b32 t0, wa, wb, 0x5410;  prmt.b32 t1, wa, wb, 0x7632;  add.rn.f16x2 %3, t0, t1;\n"
+            "}\n"
+            : "=r"(h01), "=r"(h23), "=r"(h45), "=r"(h67)
+            : "r"(win_a), "r"(win_b)
+        );
+    } else {
+        // K == 4 (4 bpw EXL3 mcg, s2 == 0 identically across all 32 lanes)
+        asm(
+            "{\n"
+            "  .reg .b32 wa, wb, t0, t1, M, mask, bias;\n"
+            "  mov.b32 M, 0xCBAC1FED;\n"
+            "  mov.b32 mask, 0x8fff8fff;\n"
+            "  mov.b32 bias, 0x3b603b60;\n"
+            "  shr.u32 wa, %5, 12; and.b32 wa, wa, 0xffff;\n"
+            "  shr.u32 wb, %5, 8;  and.b32 wb, wb, 0xffff;\n"
+            "  mul.lo.u32 wa, wa, M;  lop3.b32 wa, wa, mask, bias, 0x6a;\n"
+            "  mul.lo.u32 wb, wb, M;  lop3.b32 wb, wb, mask, bias, 0x6a;\n"
+            "  prmt.b32 t0, wa, wb, 0x5410;  prmt.b32 t1, wa, wb, 0x7632;  add.rn.f16x2 %0, t0, t1;\n"
+            "  shr.u32 wa, %5, 4;  and.b32 wa, wa, 0xffff;\n"
+            "  and.b32 wb, %5, 0xffff;\n"
+            "  mul.lo.u32 wa, wa, M;  lop3.b32 wa, wa, mask, bias, 0x6a;\n"
+            "  mul.lo.u32 wb, wb, M;  lop3.b32 wb, wb, mask, bias, 0x6a;\n"
+            "  prmt.b32 t0, wa, wb, 0x5410;  prmt.b32 t1, wa, wb, 0x7632;  add.rn.f16x2 %1, t0, t1;\n"
+            "  shr.u32 wa, %4, 12; and.b32 wa, wa, 0xffff;\n"
+            "  shr.u32 wb, %4, 8;  and.b32 wb, wb, 0xffff;\n"
+            "  mul.lo.u32 wa, wa, M;  lop3.b32 wa, wa, mask, bias, 0x6a;\n"
+            "  mul.lo.u32 wb, wb, M;  lop3.b32 wb, wb, mask, bias, 0x6a;\n"
+            "  prmt.b32 t0, wa, wb, 0x5410;  prmt.b32 t1, wa, wb, 0x7632;  add.rn.f16x2 %2, t0, t1;\n"
+            "  shr.u32 wa, %4, 4;  and.b32 wa, wa, 0xffff;\n"
             "  and.b32 wb, %4, 0xffff;\n"
             "  mul.lo.u32 wa, wa, M;  lop3.b32 wa, wa, mask, bias, 0x6a;\n"
             "  mul.lo.u32 wb, wb, M;  lop3.b32 wb, wb, mask, bias, 0x6a;\n"
@@ -473,18 +505,21 @@ __device__ __forceinline__ void exlr8_decode_b_fp16_smem(
     }
 }
 
-// Helper to stage one 128x128 weight block (4 KiB K2 / 6 KiB K3) using 256 threads
+// Helper to stage one 128x128 weight block (4 KiB K2 / 6 KiB K3 / 8 KiB K4) using 256 threads
 template <int K>
 __device__ __forceinline__ void exlr8_cp_async_wblk_256(
     uint32_t smem_dst_addr, const uint32_t* gmem_blk_ptr, uint32_t tid
 ) {
     // K=2: 256 chunks x 16B = 4096 B (1 per thread)
     // K=3: 384 chunks x 16B = 6144 B (1 per thread + 1 for tid < 128)
+    // K=4: 512 chunks x 16B = 8192 B (2 per thread)
     cp_async_16_zfill(smem_dst_addr + tid * 16u, gmem_blk_ptr + tid * 4u, true);
     if constexpr (K == 3) {
         if (tid < 128u) {
             cp_async_16_zfill(smem_dst_addr + (tid + 256u) * 16u, gmem_blk_ptr + (tid + 256u) * 4u, true);
         }
+    } else if constexpr (K == 4) {
+        cp_async_16_zfill(smem_dst_addr + (tid + 256u) * 16u, gmem_blk_ptr + (tid + 256u) * 4u, true);
     }
 }
 
@@ -570,6 +605,10 @@ extern "C" __global__ __launch_bounds__(32, 8) void exlr8_test_decode_tile_mcg_k
 extern "C" __global__ __launch_bounds__(32, 8) void exlr8_test_decode_tile_mcg_k3(
     const uint32_t* tile_u32, float* out_fp16, uint8_t* out_c4, uint8_t* out_mma, uint32_t n_tiles
 ) { exlr8_test_decode_tile_impl<3, CB_MCG>(tile_u32, out_fp16, out_c4, out_mma, n_tiles); }
+
+extern "C" __global__ __launch_bounds__(32, 8) void exlr8_test_decode_tile_mcg_k4(
+    const uint32_t* tile_u32, float* out_fp16, uint8_t* out_c4, uint8_t* out_mma, uint32_t n_tiles
+) { exlr8_test_decode_tile_impl<4, CB_MCG>(tile_u32, out_fp16, out_c4, out_mma, n_tiles); }
 
 // ============================================================================
 // Section 0: EP8 Route Grouping -> TaskDesc[] (100% CUDA Graph Safe)
@@ -921,9 +960,14 @@ extern "C" __global__ __launch_bounds__(256, 4) void exlr8_route_group_cpu_hybri
         if (static_cast<uint32_t>(as) < eff_slots) eff_slots = static_cast<uint32_t>(as);
     }
 
-    // H6: Always publish this rank's exact 64-bit hot residency bitmask into the shared
-    // 4 KiB MappedHost table (even while disabled, so re-arm starts with fresh residency).
+    // H6 + FORCE_COLD: Always publish this rank's exact 64-bit hot residency bitmask into
+    // bytes [0..2015] of the shared 4 KiB MappedHost table (even while disabled, so re-arm
+    // starts with fresh residency). Bytes [2048..4063] (u64 index 256 + layer*4 + rk) hold
+    // the optional static FLARE_ERGO_CPU_MOE_FORCE_COLD bitmask (e.g. L05/E206), routing
+    // flagged outlier experts directly to official MXFP4 on the EPYC sidecar while enabled.
+    const bool cpu_en = cpu_moe_is_enabled(cpu_mailbox) && (max_tokens <= kCpuMoeMaxTokens);
     __shared__ int32_t s_slot[64];
+    __shared__ uint64_t s_my_force_cold;
     if (tid < 64u) {
         int32_t sl = (tid < E_local)
             ? ((expert_to_slot != nullptr) ? expert_to_slot[tid] : static_cast<int32_t>(tid))
@@ -931,16 +975,23 @@ extern "C" __global__ __launch_bounds__(256, 4) void exlr8_route_group_cpu_hybri
         if (sl >= static_cast<int32_t>(eff_slots)) sl = -1;
         s_slot[tid] = sl;
     }
+    if (tid == 0u) {
+        s_my_force_cold = (cpu_en && hot_masks_table != nullptr && layer_idx < 63u && ep_rank < 4u && E_local == 64u)
+            ? cpu_moe_ld_acq_sys_u64(&hot_masks_table[256u + layer_idx * 4u + ep_rank])
+            : 0ull;
+    }
     __syncthreads();
     if (tid == 0u && hot_masks_table != nullptr && layer_idx < 63u && ep_rank < 4u && E_local == 64u) {
         uint64_t my_mask = 0ull;
         for (uint32_t le = 0u; le < 64u; ++le) {
-            if (s_slot[le] >= 0) my_mask |= (1ull << le);
+            if (s_slot[le] >= 0 && (((s_my_force_cold >> le) & 1ull) == 0ull)) {
+                my_mask |= (1ull << le);
+            }
         }
         cpu_moe_st_rel_sys_u64(&hot_masks_table[layer_idx * 4u + ep_rank], my_mask);
     }
 
-    if (!cpu_moe_is_enabled(cpu_mailbox) || max_tokens > kCpuMoeMaxTokens) {
+    if (!cpu_en) {
         if (tid == 0u && cold_meta != nullptr) {
             cold_meta[0] = 0u;
             cold_meta[1] = 0u;
@@ -1010,11 +1061,16 @@ extern "C" __global__ __launch_bounds__(256, 4) void exlr8_route_group_cpu_hybri
         uint64_t rmask[4] = {~0ull, ~0ull, ~0ull, ~0ull};
         uint64_t my_mask = 0ull;
         for (uint32_t le = 0u; le < 64u; ++le) {
-            if (s_slot[le] >= 0) my_mask |= (1ull << le);
+            if (s_slot[le] >= 0 && (((s_my_force_cold >> le) & 1ull) == 0ull)) my_mask |= (1ull << le);
         }
         if (hot_masks_table != nullptr && layer_idx < 63u) {
             for (uint32_t rk = 0u; rk < 4u; ++rk) {
-                rmask[rk] = (rk == ep_rank) ? my_mask : cpu_moe_ld_acq_sys_u64(&hot_masks_table[layer_idx * 4u + rk]);
+                if (rk == ep_rank) {
+                    rmask[rk] = my_mask;
+                } else {
+                    const uint64_t peer_fc = cpu_moe_ld_acq_sys_u64(&hot_masks_table[256u + layer_idx * 4u + rk]);
+                    rmask[rk] = cpu_moe_ld_acq_sys_u64(&hot_masks_table[layer_idx * 4u + rk]) & (~peer_fc);
+                }
             }
         } else if (ep_rank < 4u) {
             rmask[ep_rank] = my_mask;
@@ -1094,9 +1150,10 @@ extern "C" __global__ __launch_bounds__(256, 4) void exlr8_route_group_cpu_hybri
             int32_t ge = topk_ids[r];
             int32_t le = (ge >= 0) ? ((global_to_local != nullptr) ? global_to_local[ge] : ge) : -1;
             if (le >= 0 && static_cast<uint32_t>(le) < E_local) {
-                const bool is_ovf = (ge >= 0 && ge < 256) && (s_ovf_flag[ge] != 0u) && (s_slot[le] >= 0);
+                const bool is_force_cold = (s_my_force_cold != 0ull) && (((s_my_force_cold >> le) & 1ull) != 0ull);
+                const bool is_ovf = !is_force_cold && (ge >= 0 && ge < 256) && (s_ovf_flag[ge] != 0u) && (s_slot[le] >= 0);
                 if (is_ovf) s_local_ovf[le] = 1u;
-                if (s_slot[le] >= 0 && !is_ovf) {
+                if (s_slot[le] >= 0 && !is_ovf && !is_force_cold) {
                     atomicAdd(&s_hot_cnt[le], 1u);
                 } else {
                     atomicAdd(&s_cold_cnt[le], 1u);
@@ -1165,8 +1222,9 @@ extern "C" __global__ __launch_bounds__(256, 4) void exlr8_route_group_cpu_hybri
         int32_t ge = topk_ids[r];
         int32_t le = (ge >= 0) ? ((global_to_local != nullptr) ? global_to_local[ge] : ge) : -1;
         if (le >= 0 && static_cast<uint32_t>(le) < E_local) {
+            const bool is_force_cold = (s_my_force_cold != 0ull) && (((s_my_force_cold >> le) & 1ull) != 0ull);
             const bool is_ovf = (s_local_ovf[le] != 0u);
-            if (s_slot[le] >= 0 && !is_ovf) {
+            if (s_slot[le] >= 0 && !is_ovf && !is_force_cold) {
                 uint32_t pos = atomicAdd(&s_hot_cur[le], 1u);
                 const uint32_t end_e = s_hot_off[le] + s_hot_cnt[le];
                 if (pos < end_e && pos < r_cap) {
@@ -2428,6 +2486,13 @@ DEFINE_DEC_FP16(exlr8_dec_up_mcg_k3_fp16_br2,     3, false, 2u, false, CB_MCG,  
 DEFINE_DEC_FP16(exlr8_dec_down_mcg_k3_fp16_br1,   3, true,  1u, false, CB_MCG,  4)
 DEFINE_DEC_FP16(exlr8_dec_down_mcg_k3_fp16_br1_sk,3, true,  1u, true,  CB_MCG,  4)
 DEFINE_DEC_FP16(exlr8_dec_down_mcg_k3_fp16_br2,   3, true,  2u, false, CB_MCG,  2)
+
+DEFINE_DEC_FP16(exlr8_dec_up_mcg_k4_fp16_br1,     4, false, 1u, false, CB_MCG,  2)
+DEFINE_DEC_FP16(exlr8_dec_up_mcg_k4_fp16_br1_sk,  4, false, 1u, true,  CB_MCG,  2)
+DEFINE_DEC_FP16(exlr8_dec_up_mcg_k4_fp16_br2,     4, false, 2u, false, CB_MCG,  2)
+DEFINE_DEC_FP16(exlr8_dec_down_mcg_k4_fp16_br1,   4, true,  1u, false, CB_MCG,  2)
+DEFINE_DEC_FP16(exlr8_dec_down_mcg_k4_fp16_br1_sk,4, true,  1u, true,  CB_MCG,  2)
+DEFINE_DEC_FP16(exlr8_dec_down_mcg_k4_fp16_br2,   4, true,  2u, false, CB_MCG,  2)
 #undef DEFINE_DEC_FP16
 
 #define DEFINE_DEC_FP8(NAME, K_VAL, IS_DN, BR_VAL, SK_VAL, CB_VAL, LB_OCC) \
@@ -2466,6 +2531,13 @@ DEFINE_DEC_FP8(exlr8_dec_up_mcg_k3_fp8_br2,      3, false, 2u, false, CB_MCG,  2
 DEFINE_DEC_FP8(exlr8_dec_down_mcg_k3_fp8_br1,    3, true,  1u, false, CB_MCG,  4)
 DEFINE_DEC_FP8(exlr8_dec_down_mcg_k3_fp8_br1_sk, 3, true,  1u, true,  CB_MCG,  4)
 DEFINE_DEC_FP8(exlr8_dec_down_mcg_k3_fp8_br2,    3, true,  2u, false, CB_MCG,  2)
+
+DEFINE_DEC_FP8(exlr8_dec_up_mcg_k4_fp8_br1,      4, false, 1u, false, CB_MCG,  2)
+DEFINE_DEC_FP8(exlr8_dec_up_mcg_k4_fp8_br1_sk,   4, false, 1u, true,  CB_MCG,  2)
+DEFINE_DEC_FP8(exlr8_dec_up_mcg_k4_fp8_br2,      4, false, 2u, false, CB_MCG,  2)
+DEFINE_DEC_FP8(exlr8_dec_down_mcg_k4_fp8_br1,    4, true,  1u, false, CB_MCG,  2)
+DEFINE_DEC_FP8(exlr8_dec_down_mcg_k4_fp8_br1_sk, 4, true,  1u, true,  CB_MCG,  2)
+DEFINE_DEC_FP8(exlr8_dec_down_mcg_k4_fp8_br2,    4, true,  2u, false, CB_MCG,  2)
 #undef DEFINE_DEC_FP8
 
 // ============================================================================
@@ -3359,4 +3431,22 @@ DEFINE_PREFILL(exlr8_prefill_down_mcg_k3_bm256_f16acc, 3, 256u, true,  true,  CB
 DEFINE_PREFILL(exlr8_prefill_down_mcg_k3_bm256_f32acc, 3, 256u, true,  false, CB_MCG,  1)
 DEFINE_PREFILL(exlr8_prefill_down_mcg_k3_bm320_f16acc, 3, 320u, true,  true,  CB_MCG,  1)
 DEFINE_PREFILL(exlr8_prefill_down_mcg_k3_bm320_f32acc, 3, 320u, true,  false, CB_MCG,  1)
+
+DEFINE_PREFILL(exlr8_prefill_up_mcg_k4_bm64_f16acc,    4,  64u, false, true,  CB_MCG,  1)
+DEFINE_PREFILL(exlr8_prefill_up_mcg_k4_bm64_f32acc,    4,  64u, false, false, CB_MCG,  1)
+DEFINE_PREFILL(exlr8_prefill_up_mcg_k4_bm128_f16acc,   4, 128u, false, true,  CB_MCG,  1)
+DEFINE_PREFILL(exlr8_prefill_up_mcg_k4_bm128_f32acc,   4, 128u, false, false, CB_MCG,  1)
+DEFINE_PREFILL(exlr8_prefill_up_mcg_k4_bm256_f16acc,   4, 256u, false, true,  CB_MCG,  1)
+DEFINE_PREFILL(exlr8_prefill_up_mcg_k4_bm256_f32acc,   4, 256u, false, false, CB_MCG,  1)
+DEFINE_PREFILL(exlr8_prefill_up_mcg_k4_bm320_f16acc,   4, 320u, false, true,  CB_MCG,  1)
+DEFINE_PREFILL(exlr8_prefill_up_mcg_k4_bm320_f32acc,   4, 320u, false, false, CB_MCG,  1)
+
+DEFINE_PREFILL(exlr8_prefill_down_mcg_k4_bm64_f16acc,  4,  64u, true,  true,  CB_MCG,  1)
+DEFINE_PREFILL(exlr8_prefill_down_mcg_k4_bm64_f32acc,  4,  64u, true,  false, CB_MCG,  1)
+DEFINE_PREFILL(exlr8_prefill_down_mcg_k4_bm128_f16acc, 4, 128u, true,  true,  CB_MCG,  1)
+DEFINE_PREFILL(exlr8_prefill_down_mcg_k4_bm128_f32acc, 4, 128u, true,  false, CB_MCG,  1)
+DEFINE_PREFILL(exlr8_prefill_down_mcg_k4_bm256_f16acc, 4, 256u, true,  true,  CB_MCG,  1)
+DEFINE_PREFILL(exlr8_prefill_down_mcg_k4_bm256_f32acc, 4, 256u, true,  false, CB_MCG,  1)
+DEFINE_PREFILL(exlr8_prefill_down_mcg_k4_bm320_f16acc, 4, 320u, true,  true,  CB_MCG,  1)
+DEFINE_PREFILL(exlr8_prefill_down_mcg_k4_bm320_f32acc, 4, 320u, true,  false, CB_MCG,  1)
 #undef DEFINE_PREFILL

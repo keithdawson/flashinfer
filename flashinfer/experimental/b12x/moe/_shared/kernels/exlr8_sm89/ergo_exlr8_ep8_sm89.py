@@ -51,6 +51,7 @@ _KERNELS: tuple[str, ...] = (
     "exlr8_test_decode_tile_k3",
     "exlr8_test_decode_tile_mcg_k2",
     "exlr8_test_decode_tile_mcg_k3",
+    "exlr8_test_decode_tile_mcg_k4",
     # Route grouping (All-VRAM & Elastic VMM v2)
     "exlr8_route_group_bm16",
     "exlr8_route_group_bm64",
@@ -103,6 +104,12 @@ _KERNELS: tuple[str, ...] = (
     "exlr8_dec_down_mcg_k3_fp16_br1",
     "exlr8_dec_down_mcg_k3_fp16_br1_sk",
     "exlr8_dec_down_mcg_k3_fp16_br2",
+    "exlr8_dec_up_mcg_k4_fp16_br1",
+    "exlr8_dec_up_mcg_k4_fp16_br1_sk",
+    "exlr8_dec_up_mcg_k4_fp16_br2",
+    "exlr8_dec_down_mcg_k4_fp16_br1",
+    "exlr8_dec_down_mcg_k4_fp16_br1_sk",
+    "exlr8_dec_down_mcg_k4_fp16_br2",
     # Decode FP8 P16 zero-SHFL (mul1)
     "exlr8_dec_up_k2_fp8_br1",
     "exlr8_dec_up_k2_fp8_br1_sk",
@@ -129,14 +136,20 @@ _KERNELS: tuple[str, ...] = (
     "exlr8_dec_down_mcg_k3_fp8_br1",
     "exlr8_dec_down_mcg_k3_fp8_br1_sk",
     "exlr8_dec_down_mcg_k3_fp8_br2",
+    "exlr8_dec_up_mcg_k4_fp8_br1",
+    "exlr8_dec_up_mcg_k4_fp8_br1_sk",
+    "exlr8_dec_up_mcg_k4_fp8_br2",
+    "exlr8_dec_down_mcg_k4_fp8_br1",
+    "exlr8_dec_down_mcg_k4_fp8_br1_sk",
+    "exlr8_dec_down_mcg_k4_fp8_br2",
     # EP8 Local finalize
     "exlr8_ep8_local_finalize_bf16",
     "exlr8_ep8_local_finalize_cpu_bf16",
-    # Prefill (mul1 & mcg, K=2 & K=3)
+    # Prefill (mul1 K=2/3 & mcg K=2/3/4)
     *(
         f"exlr8_prefill_{proj}{cb}_k{k}_bm{bm}_{acc}"
-        for cb in ("", "_mcg")
-        for k in (2, 3)
+        for cb, ks in (("", (2, 3)), ("_mcg", (2, 3, 4)))
+        for k in ks
         for proj in ("up", "down")
         for bm in (64, 128, 256, 320)
         for acc in ("f16acc", "f32acc")
@@ -146,13 +159,13 @@ _KERNELS: tuple[str, ...] = (
 
 def prefill_dyn_smem_bytes(bits: int, bm: int) -> int:
     """Exact dynamic shared-memory size in bytes for exlr8_prefill_* kernels."""
-    blk_bytes = 64 * (8 * bits) * 4  # 4096 (K2) or 6144 (K3)
+    blk_bytes = 64 * (8 * bits) * 4  # 4096 (K2), 6144 (K3), or 8192 (K4)
     return bm * 8 + blk_bytes + 16384 + bm * 128
 
 
 DYN_SMEM_BYTES: dict[str, int] = {}
-for _cb in ("", "_mcg"):
-    for _k in (2, 3):
+for _cb, _ks in (("", (2, 3)), ("_mcg", (2, 3, 4))):
+    for _k in _ks:
         for _bm in (64, 128, 256, 320):
             _sz = prefill_dyn_smem_bytes(_k, _bm)
             for _proj in ("up", "down"):
@@ -361,10 +374,11 @@ def decode_tiles_gpu(
     Returns:
         ``(out_fp16_f32, out_p16_e4m3_f32, out_contig4_e4m3_f32)`` each ``[n_tiles, 16_n, 16_k]`` float32.
     """
-    if bits not in (2, 3):
-        raise ValueError(f"bits must be 2 or 3, got {bits}")
     if codebook not in ("mul1", "mcg"):
         raise ValueError(f"codebook must be mul1 or mcg, got {codebook!r}")
+    valid_bits = (2, 3, 4) if codebook == "mcg" else (2, 3)
+    if bits not in valid_bits:
+        raise ValueError(f"bits must be in {valid_bits} for {codebook}, got {bits}")
     tiles_c = tiles_u32.contiguous()
     n_tiles = int(tiles_c.shape[0])
     dev = tiles_c.device
@@ -643,10 +657,11 @@ def run_exlr8_ep8_moe(
     """
     eff_bits_up = int(bits if bits_up is None else bits_up)
     eff_bits_dn = int(bits if bits_dn is None else bits_dn)
-    if eff_bits_up not in (2, 3) or eff_bits_dn not in (2, 3):
-        raise ValueError(f"bits_up/bits_dn must be 2 or 3, got {eff_bits_up}/{eff_bits_dn}")
     if codebook not in ("mul1", "mcg"):
         raise ValueError(f"codebook must be mul1 or mcg, got {codebook!r}")
+    valid_bits = (2, 3, 4) if codebook == "mcg" else (2, 3)
+    if eff_bits_up not in valid_bits or eff_bits_dn not in valid_bits:
+        raise ValueError(f"bits_up/bits_dn must be in {valid_bits} for {codebook}, got {eff_bits_up}/{eff_bits_dn}")
     if suh_in is None and signs_in is None:
         raise ValueError("either suh_in (shared F16) or signs_in (shared int8) must be provided")
 
